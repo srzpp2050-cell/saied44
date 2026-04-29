@@ -1,0 +1,281 @@
+name: Direct link & Youtube downloader
+
+on:
+  workflow_dispatch:
+    inputs:
+      url:
+        description: 'Enter "URL" "v/a" "video resolution/audio bitrate" "video FPS (optional)"'
+        required: true
+
+jobs:
+  fetch:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: true
+
+      - name: Parse input (Is it YouTube?)
+        id: detect
+        run: |
+          INPUT="${{ github.event.inputs.url }}"
+          LINK=$(echo "$INPUT" | awk '{print $1}')
+          is_youtube() {
+            echo "$1" | grep -Eq '(youtube\.com/watch\?v=|youtu\.be/)'
+          }
+          if is_youtube "$LINK"; then
+            echo "IS_YOUTUBE=true" >> $GITHUB_OUTPUT
+          else
+            echo "IS_YOUTUBE=false" >> $GITHUB_OUTPUT
+          fi
+          echo "LINK=$LINK" >> $GITHUB_OUTPUT
+
+      - name: Install tools (YouTube only)
+        if: steps.detect.outputs.IS_YOUTUBE == 'true'
+        run: |
+          if ! command -v yt-dlp &> /dev/null; then
+            sudo curl -L https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp -o /usr/local/bin/yt-dlp
+            sudo chmod a+rx /usr/local/bin/yt-dlp
+          fi
+          if ! command -v jq &> /dev/null; then
+            sudo apt-get update -qq && sudo apt-get install -y -qq jq
+          fi
+          if ! command -v deno &> /dev/null; then
+            curl -fsSL https://deno.land/install.sh | sh -s -- -y
+            echo "$HOME/.deno/bin" >> $GITHUB_PATH
+          fi
+          sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg
+
+      - name: Select format (YouTube only)
+        if: steps.detect.outputs.IS_YOUTUBE == 'true'
+        id: select_format
+        run: |
+          INPUT="${{ github.event.inputs.url }}"
+          read -r _ type val1 val2 <<< "$INPUT"
+          LINK="${{ steps.detect.outputs.LINK }}"
+          if [[ "$type" != "v" && "$type" != "a" ]]; then
+            type="v"
+            val1="max"
+            val2=""
+          fi
+          if [[ "$type" == "v" ]]; then
+            case "$val1" in
+              2k) val1=1440 ;;
+              4k) val1=2160 ;;
+            esac
+          fi
+          echo "Quality spec: $type $val1 $val2"
+          echo "TYPE=$type" >> $GITHUB_OUTPUT
+          echo "VAL1=$val1" >> $GITHUB_OUTPUT
+          echo "VAL2=$val2" >> $GITHUB_OUTPUT
+          YT_DLP_ARGS="--cookies cookies.txt --js-runtimes deno --remote-components ejs:npm --no-progress"
+          VIDEO_JSON=$(yt-dlp $YT_DLP_ARGS -j "$LINK")
+          if [[ "$type" == "v" ]]; then
+            COMBINED=$(echo "$VIDEO_JSON" | jq '[.formats[] | select(.vcodec != "none" and .acodec != "none")]')
+            if [ "$(echo "$COMBINED" | jq 'length')" -eq 0 ]; then
+              echo "ERROR: No combined formats found."
+              exit 1
+            fi
+            case "$val1" in
+              max)
+                FORMAT_ID=$(echo "$COMBINED" | jq -r 'max_by(.height, .fps) | .format_id')
+                ;;
+              min)
+                FORMAT_ID=$(echo "$COMBINED" | jq -r 'min_by(.height, .fps) | .format_id')
+                ;;
+              *)
+                HEIGHT="$val1"
+                FPS="${val2:-0}"
+                HEIGHTS=$(echo "$COMBINED" | jq '[.[].height] | unique | sort')
+                CHOSEN_HEIGHT=$(echo "$HEIGHTS" | jq --argjson h "$HEIGHT" 'map({h:., d:(. - $h | abs)}) | sort_by(.d, .h) | first.h')
+                echo "Selected height: $CHOSEN_HEIGHT"
+                MATCHING=$(echo "$COMBINED" | jq --argjson h "$CHOSEN_HEIGHT" 'map(select(.height == $h))')
+                if [ "$FPS" -gt 0 ]; then
+                  EXACT=$(echo "$MATCHING" | jq --argjson f "$FPS" 'map(select(.fps == $f))')
+                  if [ "$(echo "$EXACT" | jq 'length')" -gt 0 ]; then
+                    FORMAT_ID=$(echo "$EXACT" | jq -r 'first.format_id')
+                  else
+                    FORMAT_ID=$(echo "$MATCHING" | jq -r 'max_by(.fps) | .format_id')
+                  fi
+                else
+                  FORMAT_ID=$(echo "$MATCHING" | jq -r 'max_by(.fps) | .format_id')
+                fi
+                ;;
+            esac
+            TOTAL_SIZE=$(echo "$VIDEO_JSON" | jq -r ".formats[] | select(.format_id == \"$FORMAT_ID\") | .filesize // .filesize_approx // 0")
+            echo "DOWNLOAD_ARGS=-f $FORMAT_ID" >> $GITHUB_OUTPUT
+            echo "TOTAL_SIZE=$TOTAL_SIZE" >> $GITHUB_OUTPUT
+          elif [[ "$type" == "a" ]]; then
+            AUDIO_FORMATS=$(echo "$VIDEO_JSON" | jq '[.formats[] | select(.vcodec == "none" and .acodec != "none")]')
+            if [ "$(echo "$AUDIO_FORMATS" | jq 'length')" -eq 0 ]; then
+              echo "ERROR: No audio-only formats found."
+              exit 1
+            fi
+            case "$val1" in
+              max)
+                FORMAT_ID=$(echo "$AUDIO_FORMATS" | jq -r 'max_by(.abr // .tbr) | .format_id')
+                ;;
+              min)
+                FORMAT_ID=$(echo "$AUDIO_FORMATS" | jq -r 'min_by(.abr // .tbr) | .format_id')
+                ;;
+              *)
+                BITRATE="$val1"
+                BITRATES=$(echo "$AUDIO_FORMATS" | jq '[.[].abr // .tbr] | unique | sort')
+                CHOSEN_BITRATE=$(echo "$BITRATES" | jq --argjson b "$BITRATE" 'map({br:., d:(. - $b | abs)}) | sort_by(.d, .br) | first.br')
+                FORMAT_ID=$(echo "$AUDIO_FORMATS" | jq -r --argjson br "$CHOSEN_BITRATE" 'map(select((.abr // .tbr) == $br)) | first.format_id')
+                ;;
+            esac
+            TOTAL_SIZE=$(echo "$VIDEO_JSON" | jq -r ".formats[] | select(.format_id == \"$FORMAT_ID\") | .filesize // .filesize_approx // 0")
+            echo "DOWNLOAD_ARGS=-f $FORMAT_ID" >> $GITHUB_OUTPUT
+            echo "TOTAL_SIZE=$TOTAL_SIZE" >> $GITHUB_OUTPUT
+          fi
+
+      - name: Download
+        run: |
+          LINK="${{ steps.detect.outputs.LINK }}"
+          IS_YOUTUBE="${{ steps.detect.outputs.IS_YOUTUBE }}"
+          download_with_progress() {
+            local yt_args="$1"
+            local output_template="$2"
+            local total_size="$3"
+            local url="$4"
+            yt-dlp $yt_args -o "$output_template" "$url" &
+            local dl_pid=$!
+            local output_dir="$(dirname "$output_template")"
+            sleep 1
+            while kill -0 $dl_pid 2>/dev/null; do
+              local part_file=$(ls "$output_dir"/*.part 2>/dev/null | head -n1)
+              if [ -n "$part_file" ]; then
+                local current=$(stat -c%s "$part_file" 2>/dev/null || echo 0)
+                if [ "$total_size" -gt 0 ]; then
+                  local percent=$(awk -v cur="$current" -v total="$total_size" 'BEGIN {printf "%.1f", (cur/total)*100}')
+                  echo "[yt-dlp] ${current} / ${total_size} bytes (${percent}%)"
+                else
+                  echo "[yt-dlp] ${current} bytes downloaded (total unknown)"
+                fi
+              else
+                echo "[yt-dlp] Waiting for download to start..."
+              fi
+              sleep 1
+            done
+            wait $dl_pid
+            local final_file=$(ls "$output_dir"/*.part 2>/dev/null | head -n1)
+            if [ -n "$final_file" ]; then
+              local final_size=$(stat -c%s "$final_file")
+              echo "[yt-dlp] Completed: ${final_size} bytes"
+            fi
+          }
+          if [ "$IS_YOUTUBE" != "true" ]; then
+            echo "Non-YouTube link. Downloading with wget..."
+            mkdir -p temp_download
+            cd temp_download
+            wget --progress=bar:force --content-disposition "$LINK"
+            cd ..
+          else
+            DOWNLOAD_ARGS="${{ steps.select_format.outputs.DOWNLOAD_ARGS }}"
+            TOTAL_SIZE="${{ steps.select_format.outputs.TOTAL_SIZE }}"
+            YT_DLP_ARGS="--cookies cookies.txt --js-runtimes deno --remote-components ejs:npm --no-progress"
+            mkdir -p temp_download
+            download_with_progress "$YT_DLP_ARGS $DOWNLOAD_ARGS" "temp_download/%(title)s.%(ext)s" "$TOTAL_SIZE" "$LINK"
+          fi
+
+      - name: Remux (YouTube video only)
+        if: steps.detect.outputs.IS_YOUTUBE == 'true' && steps.select_format.outputs.TYPE == 'v'
+        run: |
+          echo "Remuxing video for compatibility..."
+          cd temp_download
+          INPUT_FILE=$(ls -1 *.mp4 *.webm *.mkv 2>/dev/null | head -n1)
+          if [ -n "$INPUT_FILE" ]; then
+            OUTPUT_FILE="fixed_${INPUT_FILE}"
+            ffmpeg -i "$INPUT_FILE" -c copy "$OUTPUT_FILE" -y
+            if [ $? -eq 0 ]; then
+              rm "$INPUT_FILE"
+              mv "$OUTPUT_FILE" "$INPUT_FILE"
+              echo "Remux successful."
+            else
+              echo "Remux failed, keeping original file."
+            fi
+          fi
+          cd ..
+
+      - name: Split file & Create ZIP
+        run: |
+          cd temp_download
+          FILE=$(ls -1)
+          cd ..
+          mkdir -p downloads
+          zip -s 99m -r "downloads/${FILE}.zip" "temp_download/${FILE}"
+
+      - name: Upload to downloads folder
+        env:
+          BRANCH: ${{ github.ref_name }}
+        run: |
+          git config user.name "GitHub Actions"
+          git config user.email "actions@github.com"
+          git config http.postBuffer 524288000
+          FILES=(downloads/*)
+          total=${#FILES[@]}
+          BATCH=19
+          start=0
+          while [ $start -lt $total ]; do
+            end=$(( start + BATCH ))
+            if [ $end -gt $total ]; then end=$total; fi
+            git add "${FILES[@]:start:end-start}"
+            git commit -m "Add parts $(($start+1))-$end [skip ci]"
+            git push origin "$BRANCH"
+            start=$end
+          done
+          echo "All files uploaded to the 'downloads' folder."
+
+Explain
+Chat
+
+New Conversation
+
+🤓 Explain a complex thing
+
+Explain Artificial Intelligence so that I can explain it to my six-year-old child.
+
+
+🧠 Get suggestions and create new ideas
+
+Please give me the best 10 travel ideas around the world
+
+
+💭 Translate, summarize, fix grammar and more…
+
+Translate "I love you" French
+
+
+GPT-4o Mini
+Hello, how can I help you today?
+
+
+
+Osol Journal of Medical Sciences (OJMS)   ISSN:   3005 - 9097  DOI:Prefix/ojms/2023.00.000, pp( 17 - 24 )  17  Relationship Between Sodium, Chloride, And Potassium Levels and  Thyroid Hormone Levels in Thyroid Patients from Iraq  Khalidah Salih Merzah , Department of Medical laboratory Technology,   Osol Aldeen University  College,   Baghdad , 11001, Iraq.  Corresponding Author email:    drkhalida@ouc.edu.iq   This article is open - access under the CC BY 4.0 license (  http://creativecommons.org/licenses/by/4.0/  )  Abstract  Serum samples from thirty patients with thyroiditis disease (hyperthyroidism and hypothyroidism) were collected from  visits to the endocrinology departments of the Baghdad Teaching Hospital and the Oncology Teaching Hospital and were  compared to twenty con trol samples from healthy people. The results helped researchers determine the causes of the two  conditions by applying theoretical analyses of the thyroid gland, which included calculating the total hormone  concentration in the thyroid gland. Thyroiditis   was shown to occur more frequently in females than in males, and to peak  amongst the ages of 20 - 40. T3, T4, and TSH levels were all shown to be significantly different between hypothyroid,  hyperthyroid, and control patients (P0.005). Serum levels of potass ium and sodium are within the normal range, whereas  chloride is slightly higher.  Keywords:   Electrolytes,   Thyroid gland, TSH,   Serum Level,   Thyroiditis.  1.   Introduction  Tri - iodothyronine (T3) Thyroxin (T4) and reverse tri - iodothyronine (rT3) are the three   primary  iodothyronine hormones synthesized by thyroid follicle cells. In contrast to thyroxin and T3,  recombinant T3 (rT3) has no influence on protein, carbohydrate, or lipid metabolism and has no effect  on   oxygen   consumption   [1].   Thyroid   problems   can   be   d ivided   into   two   broad   classes —  hyperthyroidism and hypothyroidism — based on whether the patient's thyroid hormone levels are too  high or too low [2].  Hyperthyroidism, also known as thyrotoxicosis, is a medical condition in which there is an  abnormally high concentration of free thyroxine or free triiodothyronine in the blood. Around 2% of  women and 0.2% of men are diagnosed with it each year. Most cases   of Thyrotoxicosis are brought on  by one of three conditions: Graves' disease, multinodular goiter, or independently functioning solitary  thyroid nodules (7) The term "solvation" describes the process by which a salt is dissolved in a solvent  like water, a nd the dissolved salt and solvent molecules dissociate into their constituent ions and atoms  [3].  Mineral metabolism is also influenced by thyroid hormones. Changes in metal levels might cause  additional symptoms for a patient with a thyroid disease. Mineral levels are routinely evaluated in all  patients   [4,   5].   Fast   bone   turnover,   noteworthy   phosphoru s   levels,   and   beneficial   effects   on  parathormone and calcitonin all contribute to low Ca+ levels, whereas high levels of Zn+ and Mg2+  reflect the effects on GFR and slower clearance of these minerals [6].Osol Journal of Medical Sciences (OJMS)   ISSN:   3005 - 9097  DOI:Prefix/ojms/2023.00.000, pp( 17 - 24 )  18  Both the internal fluid (ICF) and the extracellular fluid (ECF) contribute to the total body water.  Because of its dependence on the Na/K - ATPase, the intracellular concentration of potassium (K1) is  reduced when oxygen and energy levels are low. ECF has so dium (Na1) as its predominant ion. During  development, ECF levels drop [7]. Newborns have a blood volume of 85 – 100 ml/kg of body weight,  whereas adolescents and adults have a blood volume of 60 – 70 ml/kg of body weight [8].  Chloride (Cl2) is the most abundant anion in plasma, connective tissue, lymph,   bone and cartilage,  as well as the extracellular fluid. The proportion of exchangeable chloride to total body weight is very  stable over the lifespan. Chloride intake and excretion typically mirror sodium intake and excretion,  however external losses and e xcretion can occur separately, often maintaining a balance with  bicarbonate status [5, 9]. Chloride is used and discarded frequently every day. Tubular reabsorption  accounts for 60% - 70% of the filtrated chloride, resulting in renal conservation. Serum T3,   T4, TSH,  Na, K, and Cl concentrations will be compared to those of healthy adults to determine the prevalence  of thyroid disease [10, 11].  2.   Materials and Methods  2.1   Study groups  The purpose of this research was to examine the metabolic alterations brought on by hyper and  hypothyroidism. From August 2016 to October 2016, data were gathered from thirty individuals aged  20 to 70 who had been diagnosed with a thyroid problem at the en docrinology department of the  Baghdad teaching hospital [12]. Patients with both overactive and underactive thyroids were included  in this investigation. We obtained all of our samples from both the public and commercial labs at  Baghdad City's Medical City . There were three distinct categories of patients:  •   First, there was Group I, which included 16 people with hyperthyroidism (5 men and 11  women).  •   Two men and twelve females with hypothyroidism made up Group II, which included a total  of 14 patients.  •   Three - person control group:   -   This group included 20 persons (9 males and 11 females) without  signs of thyroid illness.  All patients are given a comprehensive Oncology examination, which includes a general medical  history interview.  2.2   Collection of blood samples:  Using a disposable syringe, 3 ml of venous blood was drawn and placed in a plain tube, then kept at  room temperature (22°C) for 30 minutes to allow clot formation. Afterwards, the samples were  centrifuged at 5000 rpm for 5 minutes to extract the serum, whi ch was then placed in the freezer ( -  20°C) until it was time to analyze the T3, T4, TSH, K2, Ca2, and Cl -   levels [13].  2.3   Detection of Human   TSH by ELISA, T3, and T4:  In this assay, human TSH is measured using an antibody that has been coated onto a 96 - well plate.  The immobilized antibody recognizes TSH, and when a standard or sample is pipetted into the wells,  the immobilized antibody binds to the TSH [14]. After the w ells have been cleaned, anti - human TSH  antibody that has been biotinylated is injected. Pipetting HRP - conjugated streptavidin into the wellsOsol Journal of Medical Sciences (OJMS)   ISSN:   3005 - 9097  DOI:Prefix/ojms/2023.00.000, pp( 17 - 24 )  19  follows washing away any unbound biotinylated antibody. After another wash, a TMB substrate  solution is introduced to the wells, and the quantity of TSH bound is seen by a change in color [15].  Blue light is converted to yellow by the Stop Solution, and it s intensity is quantified as 450 nm.  2.4   Determination of electrolyte level  The two predominant   analytical techniques employed in this field Flame Photometry is utilized for the  determination of Na+, K+, and Cl -   ions, although using an indirect measuring approach. Conversely,  ISE methods enable direct measurements of these ions [16].  2.5   The principle of the method  The electrolyte analyzer employs the ion selective electrode approach to get accurate measurements  during testing. Sodium, potassium, chlorine, calcium ions, lithium, and a CST electrode make up the  experimental set - up's six electrodes. Separate electrodes   is equipped with an ion - selective film that  allows for the measurement of ion responses in matching samples [17]. The membrane functions as an  ion exchanger, facilitating ionic charge reactions that result in changes in the membrane potential. This  setup   enables the detection of liquid, samples, and the membrane potential in between [18]. When both  sides of the two electric potentials are checked, the resulting current is generated. The components  involved in this process include the film, samples, referen ce electrode, liquid from the reference  electrode, membrane, liquid in the internal electrodes, and the internal electrodes themselves.  The   internal electrodes within the system are responsible for fluidizing and sampling the  concentration difference of ions on both sides of the film electrode. This process generates an  electrochemical voltage. The high voltage conductance of the internal ele ctrodes facilitates the  transmission of this voltage to the amplifier. Additionally, the reference electrode also contributes to  the amplification process by guiding the voltage to its designated location. During the experiment, the  concentration of the   ion's standard solution was determined accurately to establish the calibration  curve. Additionally, the concentration of the ions in the test sample was also measured [19].  2.6   Statistical Analysis  The SPSS was used to do the statistical analyses. Quantitative data are shown as median, mean  standard deviation, and as numbers and percentages, whereas qualitative values are shown as counts  and percentages. The Kruskal - Wallis test was employed to assess   the disparities across groups,  specifically focusing on individual group differences. The Chi - square test was employed to investigate  the relationships between qualitative data. A p - value below 0.05 was deemed to be statistically  significant.  3.   Results  3.1   Demographical Picture of the Studied Samples  Patients   with   thyroiditis   were   separated   into   two   groups,   one   consisting   of   those   with  hypothyroidism (14 people) and   another with hyperthyroidism (16 people), based on the results of their  medical histories and physical tests. Both hypothyroid and hyperthyroid patients followed the same  demographic trends.Osol Journal of Medical Sciences (OJMS)   ISSN:   3005 - 9097  DOI:Prefix/ojms/2023.00.000, pp( 17 - 24 )  20  3.2   Clinical and   Prevalence   features of all studied groups  Thyroiditis prevalence across age groups and across sexes was analyzed using a clinical database.  The majority of patients, both male (13%) and female (40%), were in their twenties and thirties. In this  case, we can see this in (Table 1, Fig. 1). Additiona lly, it was observed that the female population  constituted a significant majority of the patient sample, accounting for 76.7%, whilst the male  population included a comparatively smaller proportion of 23.3%. There is no statistically significant  differenc e in age, as shown by a p - value of 0.170.  Table (1):   Age and sex distribution of patients with thyroiditis  Total Age   (years.) Total   Patients   30  60 - 70 40 - 60 20 - 40  7 0 3 4 Male Patient  (23.3) (0) (10) ) 13.3) %  23 2 9 12 Female Patient  (76.7) (6.7) ) 30) ) 40) %  30 2 12 16 Total Patient  (100) (6.7) ) 40) ) 53.3) %  Figure. 1   presents a bar chart that illustrates the distribution of individuals among thyroiditis groups and the control  group, categorized by age  3.3   The relationship between gender and   disease distribution among individuals diagnosed  with thyroiditis.  Seven   men   (23.4%   of   the   total)   had   thyroiditis;   two   had   hypothyroidism   and   five   had  hyperthyroidism (out of a total of 30 patients), whereas 23 women (76.7% of the total) had   thyroiditis;  twelve had hypothyroidism (85.7% of the total) and eleven had hyperthyroidism (68.8% of the total),  as shown in Table (2).  Table (2):   Gender   and   Disease   distribution of patients with thyroiditis  Gender   Total  Male   FemaleOsol Journal of Medical Sciences (OJMS)   ISSN:   3005 - 9097  DOI:Prefix/ojms/2023.00.000, pp( 17 - 24 )  21  Disease   Hypothyroid   Patients   2   12   14  %   14%   85%   100%  Hyperthyroid   Patients   5   11   16  %   31%   68%   100%  Control   Patients   8   12   20  %   40%   60%   100%  Total   Patients   15   35   50  %   30%   70%   100%  There is no significant relation (P = 0.271)  Figure. 2:   A bar   chart depicting the gender breakdown of illness prevalence  3.4   Thyroiditis patients' serum levels of T3, T4, and TSH were compared to those of healthy  controls.  There are statistically significant differences (P0.005) in T3, T4, and TSH levels   between patients  with hypothyroidism, hyperthyroidism, and healthy controls.   Thyroiditis patients' serum T3, T4, and  TSH values compared to healthy controls are shown in Table (4.3).  Table 3 : Hypothyroid, hyperthyroid, and control patients all had   significantly different levels of T3, T4, and TSH  (P0.005).  TSH   uU/mL T4   ng/dL T3   ng/dL Disease  Mean ± SD Mean ± SD Mean ± SD  23.76 ± 32.49 3.98   ± 3.132 5.66 ± 3.85 Hypothyroid  3.02 ± 7.932 13.33 ± 3.285 2.12 ± 9.46 Hyperthyroid  1.71   ± 9.15 7.45 ± 1.616 1.00   ± 3.83 ControlOsol Journal of Medical Sciences (OJMS)   ISSN:   3005 - 9097  DOI:Prefix/ojms/2023.00.000, pp( 17 - 24 )  22  Figure. 3 is a bar chart depicting the prevalence of different groups with respect to serum T3, T4, and TSH levels.  Thyroiditis   patients had substantially higher levels of serum chloride (P = 0.022) compared to  hypothyroid, hyperthyroid, and control patients, but no significant differences were found between the  three groups for potassium (P = 0.069) and sodium (P = 0.159).  Table (4). Thyroiditis patients had lower serum potassium, sodium, and chloride levels than healthy controls .  Chloride mEq/l Sodium mEq/l Potassium mEq/L Disease  Mean ± SD Mean ± SD Mean ± SD  105.31 ± 3.833 134.75 ± 5.157 4.18 ± 4.62 “Hypothyroid”  104.12 ± 3.441 136.86 ± 3.968 3.92 ± 5.05 “Hyperthyroid”  103.41 ± 2.138 137.77 ± 2.251 3.85 ± 2.05 “Control”  4.   Analysis and Discussion  Thyroiditis , defined largely by inflammation of the thyroid gland, comprises a broad spectrum of  illnesses   ranging from those marked by acute sickness with significant thyroid discomfort, such as sub -  acute thyroiditis and infectious thyroiditis, to those characterized by chronic inflammation of the gland,  such as Hashimoto's thyroiditis to those characterized p rimarily by thyroid dysfunction or goiter  without any clinically obvious inflammation [10, 11].  Blood pressure, body temperature, and metabolic rate are all controlled by thyroid hormones. Renal  hemodynamics, glomerular filtration, and electrolyte management can all be affected [12]. Thyroiditis  often affects individuals above the age of 20, therefor e our findings corroborate those of another study  that found no statistically significant difference between the ages of patients diagnosed at 20 and 70  (P. Value >0.05) [14]. As previously reported [15] and by the American Thyroid Association in 2014  [16] , this study found that 47.5% of the patients with thyroiditis were female and only 23.3% were  male.  The findings of our study indicate a higher prevalence of Hypothyroidism in comparison to the  control group. This suggests a potential role of anti - thyrotropin - receptor antibodies in the developmentOsol Journal of Medical Sciences (OJMS)   ISSN:   3005 - 9097  DOI:Prefix/ojms/2023.00.000, pp( 17 - 24 )  23  of hypothyroidism, maybe via the inhibition of thyrotropin function. The presence of these antibodies  has been seen in 10% of those diagnosed with goitrous autoimmune thyroiditis and in 20% of those  diagnosed with atrophic autoimmune thyroiditis [17,18]. T he frequency at which anti - thyrotropin -  receptor antibodies act as the only causative factor in cases of hypothyroidism remains uncertain..  About 5 - 10% of individuals with chronic autoimmune thyroiditis develop hypothyroidism due to  thyrotropin - receptor - blo cking antibodies, and only 40% of adults stay euthyroid once medication is  stopped [19].  The prevalence of hyperthyroidism increases with age, which has been attributed to the recognized  changes in thyroid gland structure and function that occur naturally with maturation [20]. Case studies  in the medical literature suggest that electrolyte pro blems are common in individuals with hypo -   or  hyperthyroidism, however these cases often involve more extreme cases. Most patients in this research  had normal TSH levels, and elevated or decreased TSH levels did not account for the presence of  subclinical   hypo -   and hyperthyroidism, respectively.  This is the first large - scale investigation to our knowledge to investigate the effect of thyroid  hormone on sodium and other electrolytes in the blood. To the contrary, new research presented in a  letter did not reveal any link between elevated serum TSH   and any adverse outcomes. Serum levels of  Potassium and Sodium were found to be elevated, but not significantly (P>0.05), whereas serum levels  of Chloride were found to be somewhat elevated, but not significantly.  Conclusion  There   appears to be a link between thyroid function and electrolyte abnormalities, albeit this is likely  only significant in extreme cases of hypo -   or hyperthyroidism. In conclusion, the changes in serum  electrolytes that we saw in individuals with thyroid effec ted patient were minor and not clinically  significant. Note that severe thyroid dysfunctions such thyrotoxicosis or myxedema are the most likely  causes of clinically significant electrolyte abnormalities. Furthermore, we demonstrate a higher  prevalence of   infection among females compared to males.  References:  [1]   Jalal, N. A., Al - Samarrai, A. H., & Al - Tikriti, K. A. (2010). Biochemical changes in patients  with hyperthyroidism.   Tikrit journal of pure science ,   15 (1).  [2]   Murray, R. K., Mayers, P. K.,   Granner, D. K., & Rodwell, V. W. (1990). Harper's Biochemistry  (22nd).   Chemical constituents of blood and body fluids. Appleton & Lange, Connecticut, 679 -  693.  [3]   Jalal, N. A., Al - Samarrai, A. H., & Al - Tikriti, K. A. (2010). Biochemical changes in patients  with hyperthyroidism.   Tikrit journal of pure science,   15(1).  [4]   Jalal, N. A., Al - Samarrai, A. H., & Al - Tikriti, K. A. (2010). Biochemical changes in patients  with hyperthyroidism.   Tikrit journal of pure science,   15(1).  [5]   Wood C. The overaction thyroid. Article from The Thyroid Function of America, 2002.  [6]   Haden,   S.   T.,   Marqusee,   E.,   &   Utiger,   R.   D.   (1996).   Subclinical   hyperthyroidism.   The  Endocrinologist,   6(4), 322 - 327.  [7]   Nicholas A, Nicki R, Brian R. Davidson's Principles & Practice of Medicine. 20th ed.Edinburgh:  Churchill Livingstone, 2oo6: 746 - 749.Osol Journal of Medical Sciences (OJMS)   ISSN:   3005 - 9097  DOI:Prefix/ojms/2023.00.000, pp( 17 - 24 )  24  [8]   Suneel, B., Nagendra, D. R., Aparna, R. R., Balakrishna, D., & Naidu, J. N. (2011). Mineral  status in thyroid disorder (hypo & hyper).   Int J Appl Biol Pharm,   2(4), 423 - 429.  [9]   KOLETZKO, B., GOULET, O., HUNT, J., KROHN, K., & SHAMIR, R. (2005). 6. fluid and  electrolytes (Na, Cl and K).   Journal of pediatric gastroenterology and nutrition,   41, S33 - S38...  [10]   Farnsworth, A. E., & Dobyns, B. M. (1974). Hypercalcaemia and thyrotoxicosis.   Medical  Journal of Australia,   2(21), 782 - 784.  [11]   Manoukian, M. A., Foote, J. A., & Crapo, L. M. (1999). Clinical and metabolic features of  thyrotoxic periodic paralysis in 24 episodes.   Archives of Internal Medicine,   159(6), 601 - 606.  [12]   Lazarus, J. H. (1996). Silent thyroiditis and subacute thyroiditis.   Werner and Ingbar's The  Thyroid., 577 - 591.  [13]   Pearce, E. N., Farwell, A. P., & Braverman, L. E. (2003). Thyroiditis.   New England Journal of  Medicine,   348(26), 2646 - 2655.  [14]   Rose, B., & Post, T. (2001). Clinical physiology of acid - base and electrolyte disorders (clinical  physiology of acid base & electrolyte disorders).   5th Edition: McGraw - Hill Education, 2001.  [15]   Medscape,   available   online   on    http://emedicine.medscape.com/article/125648  - overview ,  released on Feb 2022.  [16]   Ajmani, S. N., Aggarwal, D., Bhatia, P., Sharma, M., Sarabhai, V., & Paul, M. (2014). Prevalence  of overt and subclinical thyroid dysfunction among pregnant women and its effect on maternal  and fetal outcome.   the Journal of Obstetrics and Gynecology o f India,   64, 105 - 110.  [17]   Konishi, J., Kasagi, K., & Iida, Y. (1993, January). Thyroid stimulation blocking antibodies - an  overview. In   EXCERPTA MEDICA INTERNATIONAL CONGRESS SERIES   (Vol. 1028, No.  1, pp. 573 - 573). Elsevier.  [18]   Takasu, N., Yamada, T., Takasu, M., Komiya, I., Nagasawa, Y., Asawa, T., ... & Koizumi, Y.  (1992). Disappearance of thyrotropin - blocking antibodies and spontaneous recovery from  hypothyroidism in autoimmune thyroiditis.   New England Journal of Medicine ,   326(8), 513 - 518.  [19]   Wuttke, H., & Kessler, F. J. (1976). Clinical significance of serum magnesium concentration in  thyrotoxicosis (author's transl).   Medizinische Klinik,   71(6), 235 - 238.
+Translate "I love you" French
+Translate "I love you" French
+AITOPIA
+
+-
+Upgrade
+
+
+
+
+
+Ask me anything...
+
+
+
+Make a Review & Earn Credit ❤
+Chat
+Ask
+Search
+Write
+Image
+ChatFile
+Vision
+Agent
+Full Page
+Invite & Earn
